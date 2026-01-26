@@ -1,6 +1,13 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <curl/curl.h>
+#include <curl/easy.h>
+#include <libxml/parser.h>
+#include <libxml/tree.h>
+#include <libxml/xmlstring.h>
+#include <libxml/xpath.h>
 
 /*
  *TODO:
@@ -9,12 +16,24 @@
  * - don't forget "Tsudei is furaidei in California!"
  */
 
+#define UPDATE_PERIOD 7
+#define STEAM_FEED_URL "https://store.steampowered.com/feeds/newshub/app/%s/"
+
 
 typedef struct {
 	char is_match;
 	int diff_years;
 } date_result;
 
+struct string {
+	char *ptr;
+	size_t len;
+};
+
+struct last_game_update {
+	char date[32];
+	char title[500];
+};
 
 date_result check_date (char * date, date_result * result) {
 	int year = 0;
@@ -52,8 +71,167 @@ void send_post_to_discord (char * post_text) {
 }
 
 
+
+
+char * get_content_by_xpath (xmlDocPtr doc, xmlChar * xpath, char *result) {
+	xmlXPathContextPtr xpath_ctx = xmlXPathNewContext(doc);
+	if (xpath_ctx == NULL) {
+		fprintf(stderr, "Failed to create XPath context\n");
+		return "";
+	}
+
+	xmlXPathObjectPtr xpath_obj = xmlXPathEvalExpression(xpath, xpath_ctx);
+	if (xpath_obj == NULL) {
+		fprintf(stderr, "Failed to eval last_post_xpath\n");
+		xmlXPathFreeContext(xpath_ctx);
+		return "";
+	}
+	xmlNodePtr item = xpath_obj->nodesetval->nodeTab[0];
+	// is content now saved in result, separately from item?
+	// result = (char *) item->children->content;
+	strcpy(result, (char *) item->children->content);
+	// char result[200] = {0};
+	// snprintf(result, 200, "%s", item->content);
+	xmlXPathFreeObject(xpath_obj);
+	xmlXPathFreeContext(xpath_ctx);
+	return result;
+}
+
+/**
+ * example3Func:
+ * @content: the content of the document
+ * @length: the length in bytes
+ *
+ * Parse the in memory document and free the resulting tree
+ */
+void
+parse_xml (const char *content, int length, struct last_game_update *lgu) {
+	xmlDocPtr doc; /* the resulting document tree */
+
+	/*
+	 * The document being in memory, it have no base per RFC 2396,
+	 * and the "noname.xml" argument will serve as its base.
+	 */
+	doc = xmlReadMemory(content, length, "noname.xml", NULL, 0);
+	if (doc == NULL) {
+		fprintf(stderr, "Failed to parse document\n");
+		return;
+	}
+
+	// process XML...
+	char result[1000] = {0};
+
+	xmlChar * last_post_content_xpath = BAD_CAST "//item[1]/title";
+	get_content_by_xpath(doc, last_post_content_xpath, result);
+	snprintf(lgu->title, sizeof(lgu->title), "%s", result);
+
+	xmlChar * last_post_date_xpath = BAD_CAST "//item[1]/pubDate";
+	get_content_by_xpath(doc, last_post_date_xpath, result);
+	snprintf(lgu->date, sizeof(lgu->date), "%s", result);
+
+	xmlFreeDoc(doc);
+}
+
+
+
+
+size_t writefunc(void *ptr, size_t size, size_t nmemb, struct string *s)
+{
+	size_t new_len = s->len + size*nmemb;
+	s->ptr = realloc(s->ptr, new_len+1);
+	if (s->ptr == NULL) {
+		fprintf(stderr, "realloc() failed\n");
+		exit(EXIT_FAILURE);
+	}
+	memcpy(s->ptr+s->len, ptr, size*nmemb);
+	s->ptr[new_len] = '\0';
+	s->len = new_len;
+
+	return size*nmemb;
+}
+
+
+void query_steam (char * game_id, char * result) {
+
+	char url[500] = {0};
+	sprintf(url, STEAM_FEED_URL, game_id);
+
+	CURL * curl;
+	CURLcode curl_result;
+	curl = curl_easy_init();
+	if (curl) {
+		struct string s;
+		s.len = 0;
+		s.ptr = malloc(1);
+		if (s.ptr == NULL) {
+			perror("malloc() failed");
+			exit(EXIT_FAILURE);
+		}
+		s.ptr[0] = '\0';
+
+		curl_easy_setopt(curl, CURLOPT_URL, url);
+		curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, writefunc);
+		curl_easy_setopt(curl, CURLOPT_WRITEDATA, &s);
+		curl_result = curl_easy_perform(curl);
+		if(curl_result != CURLE_OK) {
+			fprintf(stderr, "curl_easy_perform() failed: %s\n",
+					curl_easy_strerror(curl_result));
+		}
+		else {
+			struct last_game_update lgu;
+			parse_xml(s.ptr, s.len, &lgu);
+			snprintf(result, 599, "[%s] %s\n", lgu.date, lgu.title);
+		}
+
+		free(s.ptr);
+		curl_easy_cleanup(curl);
+	}
+}
+
+
 void games_list_handler (char * games_file_location) {
 
+	FILE * dates_file = fopen(games_file_location, "r");
+	if (dates_file == NULL) {
+		fprintf(stderr, "Can't open file %s\n", games_file_location);
+		return;
+	}
+
+	char notification_text[10000] = {0}; // "Rejoice! Today:";
+	sprintf(notification_text, "No games were updated in last %d days.", UPDATE_PERIOD);
+	// char notification_required = 0;
+	int bytes_read = 0;
+	char * line = NULL;
+	size_t len = 0;
+	char game_id[10];
+	char game_name[256];
+	while ((bytes_read = getline(&line, &len, dates_file)) != -1) {
+		if (line[0] == '\n' || line[0] == '\0') continue;
+
+		// printf("bytes: %i, length: %lu line:\n", bytes_read, len);
+		// fwrite(line, bytes_read, 1, stdout);
+
+		int i = 0;
+		while (line[i] != ',') {
+			game_id[i] = line[i];
+			i ++;
+		}
+		game_id[i] = '\0';
+		i ++;
+
+		int j = 0;
+		while (i < bytes_read) {
+			game_name[j] = line[i];
+			i ++;
+			j ++;
+		}
+		game_name[j - 1] = '\0';
+
+		// get last news from steam
+		char result[600] = {0};
+		query_steam(game_id, result);
+		printf("%s: %s", game_name, result);
+	}
 }
 
 
