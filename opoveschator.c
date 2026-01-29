@@ -1,6 +1,9 @@
+#include <libxml2/libxml/dict.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
+#define __USE_XOPEN
 #include <time.h>
 #include <curl/curl.h>
 #include <curl/easy.h>
@@ -8,13 +11,9 @@
 #include <libxml/tree.h>
 #include <libxml/xmlstring.h>
 #include <libxml/xpath.h>
+#include ".secret.h"
+// #define DISCORD_HOOK "http://localhost:8080/"
 
-/*
- *TODO:
- * - send message to discord
- * - process games list
- * - don't forget "Tsudei is furaidei in California!"
- */
 
 #define UPDATE_PERIOD 7
 #define STEAM_FEED_URL "https://store.steampowered.com/feeds/newshub/app/%s/"
@@ -65,8 +64,50 @@ date_result check_date (char * date, date_result * result) {
 }
 
 
+void escape_string (char *string, char *result) {
+	int len = strlen(string);
+	int j = 0;
+	for (int i = 0; i < len; i++) {
+		if (string[i] == '\'') {
+			result[j] = '\\';
+			result[j + 1] = '\'';
+			j += 2;
+		} else {
+			result[j] = string[i];
+			j ++;
+		}
+	}
+}
+
+
 void send_post_to_discord (char * post_text) {
 
+	char json[21000] = {0};
+	char escaped_text[20000] = {0};
+	escape_string(post_text, escaped_text);
+	snprintf(json, sizeof(json), "{'username': 'Opoveschator', 'content': '%s'}", escaped_text);
+
+	CURL * curl;
+	CURLcode curl_result;
+	curl = curl_easy_init();
+	if (curl) {
+		struct curl_slist *headers = NULL;
+		headers = curl_slist_append(headers, "Accept: application/json");
+		headers = curl_slist_append(headers, "Content-Type: application/json");
+		headers = curl_slist_append(headers, "charset: utf-8");
+		curl_easy_setopt(curl, CURLOPT_URL, DISCORD_HOOK);
+		curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json);
+		curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "POST");
+		curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+
+		curl_result = curl_easy_perform(curl);
+		if(curl_result != CURLE_OK) {
+			fprintf(stderr, "curl_easy_perform() failed: %s\n",
+					curl_easy_strerror(curl_result));
+		}
+
+		curl_easy_cleanup(curl);
+	}
 	printf("%s\n", post_text);
 }
 
@@ -123,11 +164,15 @@ parse_xml (const char *content, int length, struct last_game_update *lgu) {
 
 	xmlChar * last_post_content_xpath = BAD_CAST "//item[1]/title";
 	get_content_by_xpath(doc, last_post_content_xpath, result);
-	snprintf(lgu->title, sizeof(lgu->title), "%s", result);
+	if (snprintf(lgu->title, sizeof(lgu->title), "%s", result) >= sizeof(lgu->title)) {
+		// oh no, string got truncated
+	}
 
 	xmlChar * last_post_date_xpath = BAD_CAST "//item[1]/pubDate";
 	get_content_by_xpath(doc, last_post_date_xpath, result);
-	snprintf(lgu->date, sizeof(lgu->date), "%s", result);
+	if (snprintf(lgu->date, sizeof(lgu->date), "%s", result) >= sizeof(lgu->date)) {
+		// oh no, string got truncated
+	}
 
 	xmlFreeDoc(doc);
 }
@@ -151,7 +196,7 @@ size_t writefunc(void *ptr, size_t size, size_t nmemb, struct string *s)
 }
 
 
-void query_steam (char * game_id, char * result) {
+void query_steam (char * game_id, struct last_game_update *lgu) {
 
 	char url[500] = {0};
 	sprintf(url, STEAM_FEED_URL, game_id);
@@ -178,9 +223,7 @@ void query_steam (char * game_id, char * result) {
 					curl_easy_strerror(curl_result));
 		}
 		else {
-			struct last_game_update lgu;
-			parse_xml(s.ptr, s.len, &lgu);
-			snprintf(result, 599, "[%s] %s\n", lgu.date, lgu.title);
+			parse_xml(s.ptr, s.len, lgu);
 		}
 
 		free(s.ptr);
@@ -197,14 +240,15 @@ void games_list_handler (char * games_file_location) {
 		return;
 	}
 
-	char notification_text[10000] = {0}; // "Rejoice! Today:";
-	sprintf(notification_text, "No games were updated in last %d days.", UPDATE_PERIOD);
-	// char notification_required = 0;
+	char notification_required = 0;
+	char notif_accum[900] = {0};
 	int bytes_read = 0;
 	char * line = NULL;
 	size_t len = 0;
 	char game_id[10];
 	char game_name[256];
+	time_t t = time(NULL);
+	struct tm now = *localtime(&t);
 	while ((bytes_read = getline(&line, &len, dates_file)) != -1) {
 		if (line[0] == '\n' || line[0] == '\0') continue;
 
@@ -228,10 +272,36 @@ void games_list_handler (char * games_file_location) {
 		game_name[j - 1] = '\0';
 
 		// get last news from steam
-		char result[600] = {0};
-		query_steam(game_id, result);
-		printf("%s: %s", game_name, result);
+		struct last_game_update lgu;
+		query_steam(game_id, &lgu);
+		// printf("%s: [%s] %s", game_name, lgu.date, lgu.title);
+
+		struct tm parsed_date;
+		// Fri, 26 Dec 2025 18:50:37 +0000
+		strptime(lgu.date, "%a, %d %b %Y %T %z", &parsed_date);
+		if ((now.tm_year * 365 + now.tm_yday) - (parsed_date.tm_year * 365 + parsed_date.tm_yday) < UPDATE_PERIOD) {
+			notification_required = 1;
+			char tmp_str[1000] = {0};
+			snprintf(tmp_str, sizeof(tmp_str), "\n%s -- %s", game_name, lgu.title);
+			strcat(notif_accum, tmp_str);
+		}
 	}
+
+	char notification_text[10000] = {0}; // "Rejoice! Today:";
+	int wait = (rand() / 1000) * 12 / (RAND_MAX / 1000) + 3;
+	if (notification_required > 0) {
+		sprintf(notification_text, "The following games were updated in last %d days: ", UPDATE_PERIOD);
+		strcat(notification_text, notif_accum);
+
+	} else {
+		sprintf(notification_text, "No games were updated in last %d days.", UPDATE_PERIOD);
+	}
+
+	strcat(notification_text, "\0");
+	send_post_to_discord(notification_text);
+	sleep(wait);
+	send_post_to_discord("Also, today is Friday in California.");
+
 }
 
 
