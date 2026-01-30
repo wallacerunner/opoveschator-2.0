@@ -1,5 +1,5 @@
-#include <libxml2/libxml/dict.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,18 +65,22 @@ date_result check_date (char * date, date_result * result) {
 
 
 void escape_string (char *string, char *result) {
-	int len = strlen(string);
-	int j = 0;
-	for (int i = 0; i < len; i++) {
-		if (string[i] == '\'') {
-			result[j] = '\\';
-			result[j + 1] = '\'';
-			j += 2;
+	int i = 0;
+	uint8_t byte = 0;
+	while ((byte = (uint8_t) string[i++])) {
+		char buf[7];
+		if ((byte < 0x20) || (byte >= 127)) {
+			sprintf(buf, "\\u%04x", byte);
 		} else {
-			result[j] = string[i];
-			j ++;
+			if ((byte == '\\') || (byte == '"')) {
+				sprintf(buf, "\\%c", byte);
+			} else {
+				sprintf(buf, "%c", byte);
+			}
 		}
+		strcat(result, buf);
 	}
+	strcat(result, "\0");
 }
 
 
@@ -85,7 +89,7 @@ void send_post_to_discord (char * post_text) {
 	char json[21000] = {0};
 	char escaped_text[20000] = {0};
 	escape_string(post_text, escaped_text);
-	snprintf(json, sizeof(json), "{'username': 'Opoveschator', 'content': '%s'}", escaped_text);
+	snprintf(json, sizeof(json), "{\"username\": \"Opoveschator\", \"content\": \"%s\"}", escaped_text);
 
 	CURL * curl;
 	CURLcode curl_result;
@@ -108,7 +112,7 @@ void send_post_to_discord (char * post_text) {
 
 		curl_easy_cleanup(curl);
 	}
-	printf("%s\n", post_text);
+	// printf("%s\n", post_text);
 }
 
 

@@ -1,2 +1,2 @@
 #!/usr/bin/sh
-gcc -g -Wall -pedantic -o $1 /usr/lib/libcurl.so /usr/lib/libxml2.so $1.c
+gcc -g -Wall -pedantic -o $1 $1.c -lcurl -lxml2
